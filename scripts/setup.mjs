@@ -17,7 +17,7 @@
  * so we can rely on Node being present here.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -44,18 +44,98 @@ function info(msg) {
   console.log(`${colors.cyan}•${colors.reset} ${msg}`);
 }
 
-/** Resolve the Claude Desktop config path for the current OS. */
-function getConfigPath() {
+/**
+ * On Windows, the Microsoft Store / packaged ("MSIX") build of Claude does NOT
+ * read the normal %APPDATA%\Roaming\Claude folder. Windows redirects a packaged
+ * app's Roaming folder to:
+ *   %LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Roaming\Claude
+ * Our installer runs outside the package, so we must detect and write there too.
+ * Returns the packaged config paths (may be empty).
+ */
+function getWindowsPackagedConfigPaths() {
+  const localAppData = process.env.LOCALAPPDATA || path.join(homedir(), "AppData", "Local");
+  const packagesDir = path.join(localAppData, "Packages");
+  const results = [];
+  let entries;
+  try {
+    entries = readdirSync(packagesDir, { withFileTypes: true });
+  } catch {
+    return results; // No Packages folder (not a Store app system).
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (!/claude/i.test(entry.name)) continue;
+    const roaming = path.join(packagesDir, entry.name, "LocalCache", "Roaming");
+    if (existsSync(roaming)) {
+      results.push(path.join(roaming, "Claude", "claude_desktop_config.json"));
+    }
+  }
+  return results;
+}
+
+/**
+ * Resolve EVERY Claude Desktop config path we should write to for this OS.
+ * Returns an array because Windows can have both a standard install and a
+ * Microsoft Store (packaged) install with different config locations.
+ */
+function getConfigPaths() {
   const home = homedir();
   switch (process.platform) {
     case "darwin":
-      return path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
-    case "win32":
-      return path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "Claude", "claude_desktop_config.json");
+      return [path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")];
+    case "win32": {
+      const standard = path.join(
+        process.env.APPDATA || path.join(home, "AppData", "Roaming"),
+        "Claude",
+        "claude_desktop_config.json",
+      );
+      // De-duplicate while keeping the standard path first.
+      return [...new Set([standard, ...getWindowsPackagedConfigPaths()])];
+    }
     default:
       // Linux / others (Claude Desktop is unofficial here, but support it anyway)
-      return path.join(home, ".config", "Claude", "claude_desktop_config.json");
+      return [path.join(home, ".config", "Claude", "claude_desktop_config.json")];
   }
+}
+
+/**
+ * Safely merge our server entry into a single config file:
+ *  - creates the folder if needed
+ *  - preserves any other servers/settings
+ *  - backs up a valid existing config first
+ */
+function writeConfigFile(configPath, serverEntry) {
+  const configDir = path.dirname(configPath);
+  if (!existsSync(configDir)) {
+    mkdirSync(configDir, { recursive: true });
+  }
+
+  let config = {};
+  if (existsSync(configPath)) {
+    const raw = readFileSync(configPath, "utf8").trim();
+    if (raw.length > 0) {
+      try {
+        config = JSON.parse(raw);
+      } catch {
+        const broken = `${configPath}.broken-${Date.now()}.bak`;
+        copyFileSync(configPath, broken);
+        info(`A config wasn't valid JSON. Backed it up to: ${broken}`);
+        config = {};
+      }
+      const backup = `${configPath}.backup-${Date.now()}.json`;
+      copyFileSync(configPath, backup);
+    }
+  }
+
+  if (typeof config !== "object" || config === null || Array.isArray(config)) {
+    config = {};
+  }
+  if (typeof config.mcpServers !== "object" || config.mcpServers === null) {
+    config.mcpServers = {};
+  }
+
+  config.mcpServers[SERVER_KEY] = serverEntry;
+  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 }
 
 /** Build the MCP server entry. Windows needs to launch npx via cmd. */
@@ -155,50 +235,16 @@ function main() {
     }
   }
 
-  // 2. Locate (and prepare) the Claude Desktop config.
-  const configPath = getConfigPath();
-  const configDir = path.dirname(configPath);
-  if (!existsSync(configDir)) {
-    mkdirSync(configDir, { recursive: true });
-    info("Created the Claude config folder (Claude Desktop may not be installed yet).");
-  }
+  // 2. Find EVERY Claude config location (handles the Microsoft Store build,
+  //    which uses a redirected folder) and write our server entry to each.
+  const serverEntry = buildServerEntry(documentsDir);
+  const configPaths = getConfigPaths();
 
-  // 3. Load existing config, preserving any other servers the user has.
-  let config = {};
-  if (existsSync(configPath)) {
-    const raw = readFileSync(configPath, "utf8").trim();
-    if (raw.length > 0) {
-      try {
-        config = JSON.parse(raw);
-      } catch {
-        // Corrupt/non-JSON config: back it up and start clean rather than crash.
-        const backup = `${configPath}.broken-${Date.now()}.bak`;
-        copyFileSync(configPath, backup);
-        info(`Existing config wasn't valid JSON. Backed it up to: ${backup}`);
-        config = {};
-      }
-    }
-    // Always back up a valid existing config before modifying it.
-    if (raw.length > 0) {
-      const backup = `${configPath}.backup-${Date.now()}.json`;
-      copyFileSync(configPath, backup);
-      info(`Backed up your existing Claude config to: ${backup}`);
-    }
+  for (const configPath of configPaths) {
+    writeConfigFile(configPath, serverEntry);
+    info(`Updated config: ${configPath}`);
   }
-
-  if (typeof config !== "object" || config === null || Array.isArray(config)) {
-    config = {};
-  }
-  if (typeof config.mcpServers !== "object" || config.mcpServers === null) {
-    config.mcpServers = {};
-  }
-
-  // 4. Add / update our server entry.
-  config.mcpServers[SERVER_KEY] = buildServerEntry(documentsDir);
-
-  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-  ok(`Connected the folder to Claude Desktop.`);
-  info(`Config file: ${configPath}`);
+  ok(`Connected the folder to Claude Desktop (${configPaths.length} config location${configPaths.length === 1 ? "" : "s"}).`);
 
   // 5. Open the dedicated folder so the user can drop files in. We skip this
   //    when using an existing folder they already know about.
