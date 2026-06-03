@@ -53,10 +53,30 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Run the cross-platform setup (creates folder + wires up Claude config).
+# 2. Ask which folder Claude should be able to read.
+#    A native "Choose folder" dialog appears. Cancel = use a dedicated folder.
 # ---------------------------------------------------------------------------
 echo ""
-if node "scripts/setup.mjs"; then
+echo -e "${CYAN}•${RESET} A window will pop up asking which folder Claude should read."
+echo "    Pick the folder you want (e.g. your Documents), or press Cancel to"
+echo "    have a new dedicated folder created for you."
+
+CHOSEN_FOLDER=$(osascript \
+  -e 'try' \
+  -e 'POSIX path of (choose folder with prompt "Choose the folder you want Claude to access (or Cancel to create a new dedicated folder):")' \
+  -e 'end try' 2>/dev/null)
+
+if [ -n "$CHOSEN_FOLDER" ]; then
+  echo -e "${GREEN}✓${RESET} You chose: $CHOSEN_FOLDER"
+else
+  echo -e "${CYAN}•${RESET} No folder chosen — I'll create a dedicated one for you."
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Run the cross-platform setup (wires up the Claude config).
+# ---------------------------------------------------------------------------
+echo ""
+if node "scripts/setup.mjs" "$CHOSEN_FOLDER"; then
   echo -e "${GREEN}${BOLD}Setup finished successfully.${RESET}"
 else
   echo ""

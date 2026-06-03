@@ -53,11 +53,29 @@ pause
 exit /b 0
 
 REM ---------------------------------------------------------------------------
-REM 2. Run the cross-platform setup (creates folder + wires up Claude config).
+REM 2. Ask which folder Claude should be able to read (native folder dialog).
+REM    Cancel = create a dedicated folder instead.
 REM ---------------------------------------------------------------------------
 :runsetup
 echo.
-node "scripts\setup.mjs"
+echo [..] A window will pop up asking which folder Claude should read.
+echo      Pick the folder you want (e.g. your Documents), or press Cancel to
+echo      have a new dedicated folder created for you.
+
+set "CHOSEN_FOLDER="
+for /f "delims=" %%i in ('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms ^| Out-Null; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Choose the folder you want Claude to access (or Cancel to create a new dedicated folder)'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"') do set "CHOSEN_FOLDER=%%i"
+
+if defined CHOSEN_FOLDER (
+    echo [OK] You chose: !CHOSEN_FOLDER!
+) else (
+    echo [..] No folder chosen - I'll create a dedicated one for you.
+)
+
+REM ---------------------------------------------------------------------------
+REM 3. Run the cross-platform setup (wires up the Claude config).
+REM ---------------------------------------------------------------------------
+echo.
+node "scripts\setup.mjs" "!CHOSEN_FOLDER!"
 if %errorlevel%==0 (
     echo.
     echo Setup finished successfully.
